@@ -304,7 +304,8 @@ st.write("")
 # Tabs
 # --------------------------------------------------------------------------- #
 has_sleep = not daily.empty and col(daily, "sleep_hours").dropna().size > 0
-tab_names = ["Overview", "Running & Training", "Vitals", "Steps & Activity"]
+tab_names = ["Overview", "Running & Training", "Performance & Body",
+             "Vitals", "Steps & Activity"]
 if has_sleep:
     tab_names.append("Sleep")
 tabs = st.tabs(tab_names)
@@ -575,9 +576,238 @@ with tabs[1]:
 
 
 # =========================================================================== #
-# VITALS
+# PERFORMANCE & BODY  —  aerobic ceiling, efficiency, recovery, lean mass
 # =========================================================================== #
 with tabs[2]:
+    # ---- VO₂ Max: the aerobic ceiling ------------------------------------- #
+    section("VO₂ Max · aerobic ceiling",
+            "Higher = bigger engine. Built by easy aerobic volume, not by "
+            "running hard.")
+    if len(vo2_series):
+        v_now = float(vo2_series.iloc[-1])
+        v_first = float(vo2_series.iloc[0])
+        v_best = float(vo2_series.max())
+        m1, m2, m3 = st.columns(3)
+        with m1:
+            st.metric("Current VO₂ Max", f"{v_now:.0f}",
+                      trend(v_now, v_first, fmt="{:+.0f}"))
+        with m2:
+            st.metric("Best on record", f"{v_best:.0f}")
+        with m3:
+            st.metric("Span", f"{len(vo2_series)} readings")
+
+        vs = vo2_series[vo2_series.index >= cutoff.date()]
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(
+            x=list(vs.index), y=list(vs.values), mode="lines+markers",
+            line=dict(color=VO2, width=2), marker=dict(size=8, color=VO2),
+            name="VO₂ Max",
+            hovertemplate="%{x|%b %d}<br>VO₂ %{y:.1f}<extra></extra>"))
+        st.plotly_chart(styled(fig, height=260, ytitle="ml/kg/min"),
+                        width="stretch")
+    else:
+        st.info("No VO₂ Max data yet — it is estimated from outdoor runs "
+                "with heart rate.")
+
+    st.write("")
+
+    # ---- Efficiency factor + intensity balance ---------------------------- #
+    c1, c2 = st.columns(2)
+    with c1:
+        section("Aerobic efficiency (EF)",
+                "Speed per heartbeat. Rising = fitter, the clearest payoff "
+                "from easy running.")
+        ef = runs_all.dropna(subset=["avg_hr", "distance_km", "duration_min"]).copy()
+        ef = ef[(ef["avg_hr"] > 0) & (ef["duration_min"] > 0)]
+        if not ef.empty:
+            # metres per minute per beat — unitless efficiency index
+            ef["ef"] = (ef["distance_km"] * 1000 / ef["duration_min"]) / ef["avg_hr"]
+            ef = ef[ef["date"] >= cutoff]
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(
+                x=ef["date"], y=ef["ef"], mode="markers",
+                marker=dict(size=8, color=VO2, opacity=0.45),
+                name="Per run",
+                hovertemplate="%{x|%b %d}<br>EF %{y:.3f}<extra></extra>"))
+            if len(ef) >= 5:
+                fig.add_trace(go.Scatter(
+                    x=ef["date"], y=ef["ef"].rolling(5, min_periods=2).mean(),
+                    mode="lines", line=dict(color=VO2, width=2),
+                    name="5-run trend",
+                    hovertemplate="%{x|%b %d}<br>trend %{y:.3f}<extra></extra>"))
+            st.plotly_chart(styled(fig, height=280, ytitle="m/min per beat",
+                                   legend=True), width="stretch")
+        else:
+            st.info("Need runs with heart rate to compute efficiency.")
+
+    with c2:
+        section("Intensity balance · 80/20 rule",
+                "Share of weekly running time by effort. Target ≈ 80% easy.")
+        zc = ["hr_zone_1", "hr_zone_2", "hr_zone_3", "hr_zone_4", "hr_zone_5"]
+        if all(c in runs_all.columns for c in zc) and not runs_all.empty:
+            z = runs_all[runs_all["date"] >= cutoff].copy()
+            z["week"] = z["date"].dt.to_period("W").dt.start_time
+            zg = z.groupby("week")[zc].sum()
+            zg = zg[zg.sum(axis=1) > 0]
+            if not zg.empty:
+                total = zg.sum(axis=1)
+                easy = (zg["hr_zone_1"] + zg["hr_zone_2"]) / total * 100
+                hard = (zg["hr_zone_3"] + zg["hr_zone_4"]
+                        + zg["hr_zone_5"]) / total * 100
+                fig = go.Figure()
+                # blue/orange: CVD-validated pair (ΔE 28 protan) — green/red fails
+                fig.add_trace(go.Bar(
+                    x=easy.index, y=easy.values, name="Easy (Z1–2)",
+                    marker_color=STEPS, marker_line_color="white",
+                    marker_line_width=1.5,
+                    hovertemplate="%{x|%b %d}<br>Easy %{y:.0f}%<extra></extra>"))
+                fig.add_trace(go.Bar(
+                    x=hard.index, y=hard.values, name="Hard (Z3–5)",
+                    marker_color=ACCENT, marker_line_color="white",
+                    marker_line_width=1.5,
+                    hovertemplate="%{x|%b %d}<br>Hard %{y:.0f}%<extra></extra>"))
+                fig.add_hline(y=80, line=dict(color=MUTED, width=1.5,
+                                              dash="dash"),
+                              annotation_text="80% easy target",
+                              annotation_font=dict(size=11, color=MUTED))
+                fig.update_layout(barmode="stack", yaxis_range=[0, 100])
+                st.plotly_chart(styled(fig, height=280, ytitle="% of time",
+                                       legend=True), width="stretch")
+                avg_easy = float(easy.mean())
+                if avg_easy < 70:
+                    st.warning(
+                        f"Only **{avg_easy:.0f}%** of your running time is easy "
+                        f"(target ≈80%). Too much hard running blunts aerobic "
+                        f"gains and steals recovery from lifting.")
+                else:
+                    st.success(f"**{avg_easy:.0f}%** easy — good polarisation.")
+            else:
+                st.info("No heart-rate zone data in this window.")
+        else:
+            st.info("No heart-rate zone data available.")
+
+    st.write("")
+
+    # ---- Recovery quality ------------------------------------------------- #
+    c3, c4 = st.columns(2)
+    with c3:
+        section("Resting HR vs baseline",
+                "Below baseline = recovered. ≥4 bpm above = back off.")
+        r = dd.dropna(subset=["resting_hr"])
+        if not r.empty:
+            base = float(r["resting_hr"].tail(60).median())
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(
+                x=r["date"], y=r["resting_hr"], mode="lines",
+                line=dict(color=HR, width=2), name="Resting HR",
+                hovertemplate="%{x|%b %d}<br>%{y:.0f} bpm<extra></extra>"))
+            fig.add_hline(y=base, line=dict(color=MUTED, width=1.5, dash="dash"),
+                          annotation_text=f"baseline {base:.0f}",
+                          annotation_font=dict(size=11, color=MUTED))
+            fig.add_hline(y=base + 4, line=dict(color=ACCENT, width=1.5,
+                                                dash="dot"),
+                          annotation_text="+4 back off",
+                          annotation_font=dict(size=11, color=ACCENT))
+            st.plotly_chart(styled(fig, height=280, ytitle="bpm", legend=True),
+                            width="stretch")
+        else:
+            st.info("No resting heart-rate data.")
+
+    with c4:
+        section("Overnight recharge",
+                "Body Battery gained in sleep. Low = under-recovered.")
+        b = dd.dropna(subset=["bb_charged"]) if "bb_charged" in dd else pd.DataFrame()
+        if not b.empty:
+            fig = go.Figure(go.Bar(
+                x=b["date"], y=b["bb_charged"], marker_color=BATTERY,
+                marker_line_width=0, name="Charged",
+                hovertemplate="%{x|%b %d}<br>+%{y:.0f}<extra></extra>"))
+            st.plotly_chart(styled(fig, height=280, ytitle="points"),
+                            width="stretch")
+        else:
+            st.info("No Body Battery recharge data.")
+
+    st.write("")
+
+    # ---- Lean mass / body composition ------------------------------------- #
+    section("Lean muscle & body composition",
+            "Tracks whether hybrid training is adding muscle or shedding it.")
+    body = D.get("body") or {}
+    wlist = body.get("dateWeightList") or []
+    if wlist:
+        bdf = pd.DataFrame(wlist)
+        dcol = "calendarDate" if "calendarDate" in bdf else "date"
+        bdf[dcol] = pd.to_datetime(bdf[dcol], errors="coerce")
+        bdf = bdf.dropna(subset=[dcol]).sort_values(dcol)
+        # Garmin reports mass in grams
+        for src, lbl in (("weight", "Weight"), ("muscleMass", "Lean muscle")):
+            if src in bdf:
+                bdf[lbl] = pd.to_numeric(bdf[src], errors="coerce") / 1000.0
+                if profile.get("unit_system") == "statute_us":
+                    bdf[lbl] = bdf[lbl] * 2.20462
+        unit = "lb" if profile.get("unit_system") == "statute_us" else "kg"
+        have = [c for c in ("Weight", "Lean muscle") if c in bdf]
+        if have:
+            b1, b2 = st.columns(2)
+            for cont, lbl, colr in zip((b1, b2), have, (INK, BATTERY)):
+                with cont:
+                    ser = bdf.dropna(subset=[lbl])
+                    st.metric(lbl, f"{ser[lbl].iloc[-1]:.1f} {unit}",
+                              trend(ser[lbl].iloc[-1], ser[lbl].iloc[0],
+                                    fmt="{:+.1f}", unit=f" {unit}"))
+                    fig = go.Figure(go.Scatter(
+                        x=ser[dcol], y=ser[lbl], mode="lines+markers",
+                        line=dict(color=colr, width=2),
+                        marker=dict(size=8, color=colr), name=lbl,
+                        hovertemplate="%{x|%b %d}<br>%{y:.1f} "
+                                      + unit + "<extra></extra>"))
+                    st.plotly_chart(styled(fig, height=240, ytitle=unit),
+                                    width="stretch")
+        else:
+            st.info("Body-composition entries found but no weight/muscle "
+                    "fields.")
+    else:
+        st.warning(
+            "**No body-composition data is syncing.** This is the one metric "
+            "your watch cannot infer — it needs a smart scale. Without it you "
+            "cannot tell whether the scale moving is muscle or fat, which is "
+            "the core question for a hybrid athlete.\n\n"
+            "**To enable:** pair a Garmin Index scale, or connect a Withings / "
+            "Renpho scale to Garmin Connect. Weight, body fat and muscle mass "
+            "then flow in automatically and this panel fills itself in.")
+
+    st.write("")
+
+    # ---- Strength logging ------------------------------------------------- #
+    section("Strength sessions logged",
+            "Recovery metrics only count what you record.")
+    LIFT = ["strength_training", "hiit", "indoor_cardio", "fitness_equipment"]
+    lifts = acts[acts["type"].isin(LIFT)] if not acts.empty else pd.DataFrame()
+    lw = lifts[lifts["date"] >= cutoff] if not lifts.empty else pd.DataFrame()
+    if not lw.empty:
+        lw = lw.copy()
+        lw["week"] = lw["date"].dt.to_period("W").dt.start_time
+        cnt = lw.groupby("week").size()
+        fig = go.Figure(go.Bar(
+            x=cnt.index, y=cnt.values, marker_color=SLEEP,
+            marker_line_width=0, name="Sessions",
+            hovertemplate="%{x|%b %d}<br>%{y} sessions<extra></extra>"))
+        fig.add_hline(y=3, line=dict(color=MUTED, width=1.5, dash="dash"),
+                      annotation_text="3×/week target",
+                      annotation_font=dict(size=11, color=MUTED))
+        st.plotly_chart(styled(fig, height=240, ytitle="sessions"),
+                        width="stretch")
+    else:
+        st.info("No strength sessions logged in this window. If you lift but "
+                "don't record it, Garmin's load and recovery numbers "
+                "**overstate how fresh you are** — they only see running. "
+                "Logging even a rough session makes readiness advice accurate.")
+
+
+# =========================================================================== #
+# VITALS
+# =========================================================================== #
+with tabs[3]:
     c1, c2 = st.columns(2)
     with c1:
         section("Stress", "Daily average · 0–100")
@@ -659,7 +889,7 @@ with tabs[2]:
 # =========================================================================== #
 # STEPS & ACTIVITY
 # =========================================================================== #
-with tabs[3]:
+with tabs[4]:
     c1, c2 = st.columns(2)
     with c1:
         section("Steps", "Daily with 7-day average")
@@ -726,7 +956,7 @@ with tabs[3]:
 # SLEEP (conditional)
 # =========================================================================== #
 if has_sleep:
-    with tabs[4]:
+    with tabs[5]:
         section("Sleep duration & stages", "Hours per night")
         s = daily.dropna(subset=["sleep_hours"])
         s = s[s["date"] >= cutoff]
