@@ -1,13 +1,9 @@
-name: Daily Garmin Coach
+name: Garmin Coach (manual)
 
-# Emails a personalized daily training + nutrition plan.
-# Runs in the cloud, so it fires even when your laptop is off.
+# Only send a coaching email when explicitly started from the Actions tab.
 
 on:
-  schedule:
-    # 13:37 UTC ≈ 6:37 am
-    - cron: "37 13 * * *"
-  workflow_dispatch: {}   # lets you trigger a run manually from the Actions tab
+  workflow_dispatch: {}
 
 concurrency:
   group: daily-coach
