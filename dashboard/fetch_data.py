@@ -1,36 +1,26 @@
-#!/usr/bin/env python3
-"""Fetch Garmin Connect data and cache it locally for the dashboard.
+"""Fetch up to a year of activity and daily Garmin metrics for the signed-in profile."""
 
-Authentication reuses the token saved in ``~/.garminconnect`` (created by
-``example.py`` or the first interactive login). Raw per-day responses are
-cached under ``data/raw/`` so re-runs are incremental — only missing days are
-fetched. Processed, dashboard-ready tables are written to ``data/`` as CSV/JSON.
-
-Usage:
-    python fetch_data.py --days 120 --history-days 365
-
-Environment:
-    GARMINTOKENS   path to token store (default ~/.garminconnect)
-"""
 from __future__ import annotations
 
-import argparse
 import json
-import os
 import time
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from tempfile import NamedTemporaryFile
+from typing import Any
 
+from filelock import Timeout
 from garminconnect import (
     Garmin,
+    GarminConnectAuthenticationError,
     GarminConnectConnectionError,
+    GarminConnectConsentRequiredError,
+    GarminConnectNotFoundError,
     GarminConnectTooManyRequestsError,
 )
 
-HERE = Path(__file__).resolve().parent
-DATA_DIR = HERE / "data"
-RAW_DIR = DATA_DIR / "raw"
+from dashboard import accounts
 
 
 # --------------------------------------------------------------------------- #
@@ -40,23 +30,25 @@ def log(msg: str) -> None:
     print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
 
 
-def safe_call(fn: Callable[..., Any], *args: Any, retries: int = 3) -> Any:
-    """Call an API method, retrying on rate limits, returning None on failure."""
+def safe_call(fn: Callable[..., Any], *args: Any, retries: int = 3, missing=None) -> Any:
+    """Retry transient errors. Never turn an expired login into missing data."""
     for attempt in range(retries):
         try:
             return fn(*args)
-        except GarminConnectTooManyRequestsError:
-            wait = 5 * (attempt + 1)
-            log(f"  rate limited, sleeping {wait}s ...")
+        except (
+            GarminConnectAuthenticationError,
+            GarminConnectTooManyRequestsError,
+            GarminConnectConsentRequiredError,
+        ):
+            raise
+        except GarminConnectNotFoundError:
+            return missing
+        except GarminConnectConnectionError as exc:
+            wait = (5 if "429" in str(exc) else 1) * (attempt + 1)
+        if attempt + 1 < retries:
+            log(f"  Retrying {fn.__name__} in {wait}s ...")
             time.sleep(wait)
-        except (GarminConnectConnectionError, Exception) as e:  # noqa: BLE001
-            msg = str(e)
-            if "429" in msg:
-                wait = 5 * (attempt + 1)
-                log(f"  429, sleeping {wait}s ...")
-                time.sleep(wait)
-                continue
-            return None
+    log(f"  No response from {fn.__name__}.")
     return None
 
 
@@ -67,29 +59,54 @@ def daterange(start: date, end: date):
         d += timedelta(days=1)
 
 
-def write_json(path: Path, obj: Any) -> None:
+def write_text(path: Path, text: str) -> None:
+    """Publish a complete file so a dashboard reload never sees a partial JSON file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, default=str))
+    with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+        tmp.write(text)
+    Path(tmp.name).replace(path)
+
+
+def write_json(path: Path, obj: Any) -> None:
+    write_text(path, json.dumps(obj, default=str))
+
+
+def read_cache(path: Path) -> dict[str, Any]:
+    try:
+        obj = json.loads(path.read_text())
+        return obj if isinstance(obj, dict) else {}
+    except (FileNotFoundError, ValueError):
+        return {}
 
 
 # --------------------------------------------------------------------------- #
 # Per-day cache (user_summary + sleep)
 # --------------------------------------------------------------------------- #
-def fetch_day(api: Garmin, d: str, force: bool = False) -> dict[str, Any]:
-    """Return cached raw bundle for a day, fetching if missing."""
-    cache = RAW_DIR / f"{d}.json"
-    if cache.exists() and not force:
-        try:
-            return json.loads(cache.read_text())
-        except Exception:  # noqa: BLE001
-            pass
+def fetch_day(
+    api: Garmin, d: str, raw: Path, force: bool = False, expected_steps: int | None = None
+) -> dict[str, Any]:
+    """Refresh incomplete days, including partial days left by a gap in syncs."""
+    cache = raw / f"{d}.json"
+    old = read_cache(cache)
+    summary = old.get("summary") or {}
+    if (
+        not force
+        and old.get("date") == d
+        and summary
+        and old.get("sleep") is not None
+        and (expected_steps is None or expected_steps == summary.get("totalSteps"))
+    ):
+        return old
 
-    bundle = {
-        "date": d,
-        "summary": safe_call(api.get_user_summary, d),
-        "sleep": safe_call(api.get_sleep_data, d),
-    }
+    summary = safe_call(api.get_user_summary, d, missing={"calendarDate": d})
+    if not summary or summary.get("calendarDate", d) != d:
+        raise GarminConnectConnectionError(f"Daily summary unavailable for {d}")
+    sleep = safe_call(api.get_sleep_data, d, missing={})
+    if sleep is None:
+        sleep = old.get("sleep")
+    bundle = {"date": d, "summary": summary, "sleep": sleep}
     write_json(cache, bundle)
+    time.sleep(0.2)
     return bundle
 
 
@@ -111,6 +128,7 @@ def flatten_daily(bundle: dict[str, Any]) -> dict[str, Any]:
     dist_m = g(s, "totalDistanceMeters", default=0) or 0
     sleep_secs = dto.get("sleepTimeSeconds")
     overall = scores.get("overall") or {}
+    stress = s.get("averageStressLevel")
 
     return {
         "date": bundle.get("date"),
@@ -134,7 +152,7 @@ def flatten_daily(bundle: dict[str, Any]) -> dict[str, Any]:
         "min_hr": s.get("minHeartRate"),
         "max_hr": s.get("maxHeartRate"),
         # stress
-        "avg_stress": s.get("averageStressLevel"),
+        "avg_stress": stress if stress is not None and stress >= 0 else None,
         "max_stress": s.get("maxStressLevel"),
         "stress_qualifier": s.get("stressQualifier"),
         # body battery
@@ -157,7 +175,7 @@ def flatten_daily(bundle: dict[str, Any]) -> dict[str, Any]:
 
 
 def _h(secs) -> float | None:
-    return round(secs / 3600, 2) if secs else None
+    return round(secs / 3600, 2) if secs is not None else None
 
 
 def flatten_activity(a: dict[str, Any]) -> dict[str, Any]:
@@ -167,7 +185,6 @@ def flatten_activity(a: dict[str, Any]) -> dict[str, Any]:
     dist_m = a.get("distance") or 0
     dur = a.get("duration") or 0
     return {
-        "activity_id": a.get("activityId"),
         "name": a.get("activityName"),
         "type": at.get("typeKey"),
         "start_local": a.get("startTimeLocal"),
@@ -206,12 +223,15 @@ PR_LABELS = {
     2: ("1 mile", "time"),
     3: ("5 km", "time"),
     4: ("10 km", "time"),
+    5: ("Half marathon", "time"),
+    6: ("Marathon", "time"),
     7: ("Longest run", "distance"),
     8: ("Longest ride", "distance"),
     12: ("Most steps (day)", "count"),
     13: ("Most steps (week)", "count"),
     14: ("Most steps (month)", "count"),
-    16: ("Most floors (day)", "count"),
+    15: ("Longest step goal streak", "days"),
+    16: ("Current step goal streak", "days"),
     17: ("Longest swim", "distance"),
 }
 
@@ -228,9 +248,9 @@ def flatten_prs(prs: list[dict]) -> list[dict]:
                 "kind": kind,
                 "value": pr.get("value"),
                 "activity_type": pr.get("activityType"),
-                "activity_name": pr.get("activityName"),
-                "date": (pr.get("prStartTimeGmtFormatted")
-                         or pr.get("actStartDateTimeInGMTFormatted") or "")[:10],
+                "date": (pr.get("prStartTimeGmtFormatted") or pr.get("actStartDateTimeInGMTFormatted") or "")[
+                    :10
+                ],
             }
         )
     return out
@@ -239,102 +259,112 @@ def flatten_prs(prs: list[dict]) -> list[dict]:
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Fetch Garmin data for the dashboard")
-    ap.add_argument("--days", type=int, default=120,
-                    help="days of detailed daily vitals (default 120)")
-    ap.add_argument("--history-days", type=int, default=365,
-                    help="days of activity/range history (default 365)")
-    ap.add_argument("--refresh-today", action="store_true",
-                    help="force re-fetch of the most recent 3 days")
-    args = ap.parse_args()
+def sync(
+    api: Garmin,
+    today: date,
+    days: int,
+    history_days: int,
+    refresh_today: bool,
+    *,
+    folder: Path,
+    progress=None,
+) -> None:
+    # Both Garmin endpoints and the local date iterator include the end date.
+    detail_start = today - timedelta(days=days - 1)
+    start = (today - timedelta(days=history_days - 1)).isoformat()
+    end = today.isoformat()
+    snapshot = folder / "dashboard.json"
+    last_sync = read_cache(snapshot).get("profile", {}).get("fetched_at", "")[:10]
+    steps = safe_call(api.get_daily_steps, start, end)
+    acts = safe_call(api.get_activities_by_date, start, end)
+    if not isinstance(steps, list) or not isinstance(acts, list):
+        raise GarminConnectConnectionError("Incomplete activity or step history")
+    step_counts = {s["calendarDate"]: s.get("totalSteps") for s in steps}
+    log(f"Received {len(steps)} step summaries and {len(acts)} activities.")
 
-    tokenstore = os.path.expanduser(os.getenv("GARMINTOKENS", "~/.garminconnect"))
-    # Credentials are optional but make the job self-healing: when GARMIN_EMAIL /
-    # GARMIN_PASSWORD are set (as CI secrets), login() falls back to a fresh
-    # email+password login if the cached DI token has expired, instead of dying
-    # with a 401. Requires the account to not prompt for MFA non-interactively.
-    email = os.getenv("GARMIN_EMAIL") or None
-    password = os.getenv("GARMIN_PASSWORD") or None
-    api = Garmin(email=email, password=password)
-    api.login(tokenstore)
-    log("Logged in." if email else "Logged in with saved token.")
-
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
-
-    today = date.today()
-    detail_start = today - timedelta(days=args.days)
-    history_start = today - timedelta(days=args.history_days)
-
-    # ---- profile -------------------------------------------------------- #
-    profile = {
-        "full_name": safe_call(api.get_full_name),
-        "unit_system": safe_call(api.get_unit_system),
-        "fetched_at": datetime.now().isoformat(timespec="seconds"),
-        "detail_days": args.days,
-        "history_days": args.history_days,
-    }
-    write_json(DATA_DIR / "profile.json", profile)
-    log(f"Profile: {profile['full_name']} ({profile['unit_system']})")
-
-    # ---- daily vitals (cached per day) ---------------------------------- #
-    days = list(daterange(detail_start, today))
     daily_rows = []
-    recent_cut = today - timedelta(days=3)
-    for i, d in enumerate(days, 1):
+    missing_sleep = 0
+    for i, d in enumerate(daterange(detail_start, today), 1):
         ds = d.isoformat()
-        force = args.refresh_today and d >= recent_cut
-        bundle = fetch_day(api, ds, force=force)
+        force = refresh_today and (d >= today - timedelta(days=2) or ds == last_sync)
+        bundle = fetch_day(api, ds, folder / "raw", force=force, expected_steps=step_counts.get(ds))
         daily_rows.append(flatten_daily(bundle))
-        if i % 20 == 0 or i == len(days):
-            log(f"  daily vitals {i}/{len(days)}")
-        if not (RAW_DIR / f"{ds}.json").exists() or force:
-            time.sleep(0.2)
-    import pandas as pd
-    pd.DataFrame(daily_rows).to_csv(DATA_DIR / "daily.csv", index=False)
-    log(f"Wrote daily.csv ({len(daily_rows)} rows)")
+        if bundle.get("sleep") is None:
+            missing_sleep += 1
+        if progress and (i == 1 or i % 5 == 0 or i == days):
+            progress(i, days)
+        if i % 20 == 0 or i == days:
+            log(f"  daily vitals {i}/{days}")
 
-    # ---- activities (range) --------------------------------------------- #
-    acts = safe_call(api.get_activities_by_date,
-                     history_start.isoformat(), today.isoformat()) or []
-    act_rows = [flatten_activity(a) for a in acts]
-    pd.DataFrame(act_rows).to_csv(DATA_DIR / "activities.csv", index=False)
-    log(f"Wrote activities.csv ({len(act_rows)} activities)")
+    snapshots = {
+        "training_status": safe_call(api.get_training_status, end),
+        "race_predictions": safe_call(api.get_race_predictions),
+        "personal_records": safe_call(api.get_personal_record),
+        "body_composition": safe_call(api.get_body_composition, start, end),
+    }
+    records = snapshots["personal_records"]
+    if records is not None:
+        snapshots["personal_records"] = flatten_prs(records if isinstance(records, list) else [records])
+    # One atomic publication keeps the last complete view intact if a sync fails.
+    # Daily responses are saved incrementally so interrupted first syncs can resume.
+    write_json(
+        snapshot,
+        {
+            "daily": daily_rows,
+            "activities": [flatten_activity(a) for a in acts],
+            "profile": {
+                "unit_system": api.get_unit_system(),
+                "fetched_at": datetime.now().isoformat(timespec="seconds"),
+                "missing_sleep_responses": missing_sleep,
+                "unavailable": [k for k, v in snapshots.items() if v is None],
+            },
+            **snapshots,
+        },
+    )
+    log(f"Synced {days} days through {end}.")
 
-    # ---- daily steps long history (range) ------------------------------- #
-    steps = safe_call(api.get_daily_steps,
-                      history_start.isoformat(), today.isoformat()) or []
-    pd.DataFrame(steps).to_csv(DATA_DIR / "steps_history.csv", index=False)
-    log(f"Wrote steps_history.csv ({len(steps)} days)")
 
-    # ---- weekly aggregates ---------------------------------------------- #
-    weeks = max(8, args.history_days // 7)
-    write_json(DATA_DIR / "weekly_steps.json",
-               safe_call(api.get_weekly_steps, today.isoformat(), weeks) or [])
-    write_json(DATA_DIR / "weekly_stress.json",
-               safe_call(api.get_weekly_stress, today.isoformat(), weeks) or [])
-    write_json(DATA_DIR / "weekly_intensity.json",
-               safe_call(api.get_weekly_intensity_minutes, today.isoformat(), weeks) or [])
-    log("Wrote weekly aggregates.")
+def refresh(profile: accounts.Profile, progress=None) -> None:
+    """Serialize manual and scheduled syncs. Never mix different users' days."""
+    try:
+        with accounts.lock():
+            if accounts.current() != profile:
+                raise accounts.AccountError("Your signed-in account changed. Reload this page.")
+            api = Garmin()
+            api.login(str(profile.session))
+            if accounts.identity(api) != profile.identity:
+                raise accounts.AccountError("Garmin returned another account. Sign out and reconnect.")
+            sync(api, date.today(), 365, 365, True, folder=profile.data, progress=progress)
+    except accounts.AccountError:
+        raise
+    except Timeout:
+        raise accounts.AccountError("A sync is already running. Reload when it finishes.") from None
+    except GarminConnectConsentRequiredError:
+        raise accounts.AccountError(
+            "Review your data permissions in Garmin Connect, then sync again."
+        ) from None
+    except GarminConnectAuthenticationError:
+        raise accounts.AccountError("Your Garmin session expired. Sign out and reconnect.") from None
+    except GarminConnectTooManyRequestsError:
+        raise accounts.AccountError("Garmin limited this sync. Wait and select Sync to resume.") from None
+    except OSError:
+        raise accounts.AccountError("Cannot save Garmin data. Check local permissions and space.") from None
+    except Exception:
+        raise accounts.AccountError(
+            "Garmin could not finish the sync. Select Sync to resume later."
+        ) from None
 
-    # ---- training & performance snapshots ------------------------------- #
-    write_json(DATA_DIR / "training_status.json",
-               safe_call(api.get_training_status, today.isoformat()))
-    write_json(DATA_DIR / "max_metrics.json",
-               safe_call(api.get_max_metrics, today.isoformat()))
-    write_json(DATA_DIR / "race_predictions.json",
-               safe_call(api.get_race_predictions))
-    write_json(DATA_DIR / "personal_records.json",
-               flatten_prs(safe_call(api.get_personal_record) or []))
 
-    # body composition / weight (may be empty)
-    write_json(DATA_DIR / "body_composition.json",
-               safe_call(api.get_body_composition,
-                         history_start.isoformat(), today.isoformat()))
-    log("Wrote training/performance snapshots.")
-
-    log("DONE. Data written to %s" % DATA_DIR)
+def main() -> int:
+    profile = accounts.current()
+    if profile is None:
+        log("No Garmin account is connected.")
+        return 0
+    try:
+        refresh(profile)
+    except accounts.AccountError as error:
+        log(str(error))
+        return 1
     return 0
 
 

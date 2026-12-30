@@ -1,13 +1,23 @@
 [theme]
 base = "light"
-primaryColor = "#FF5A36"
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F7F7F8"
-textColor = "#0F172A"
+primaryColor = "#087E72"
+backgroundColor = "#F6F8F8"
+secondaryBackgroundColor = "#EDF2F2"
+textColor = "#12292C"
 font = "sans serif"
+baseRadius = "0.75rem"
+borderColor = "#DDE6E5"
 
 [server]
 headless = true
+address = "127.0.0.1"
+enableStaticServing = true
+disconnectedSessionTTL = 30
+runOnSave = true
+
+[client]
+toolbarMode = "minimal"
+showErrorDetails = "none"
 
 [browser]
 gatherUsageStats = false

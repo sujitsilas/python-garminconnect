@@ -1,4 +1,0 @@
-# config.yaml is committable (no secrets). Local secrets + reports are not.
-config.local.yaml
-reports/
-*.local
