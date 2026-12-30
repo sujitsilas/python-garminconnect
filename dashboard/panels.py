@@ -124,12 +124,18 @@ def headline(daily, runs, vo2, unit, factor, colors):
     st.html('<div class="tile-grid">' + "".join(cards) + "</div>")
 
 
+def day_label(value):
+    """Format a day without OS-specific strftime flags."""
+    day = pd.Timestamp(value)
+    return f"{day:%b} {day.day}"
+
+
 def changes(periods, unit, factor):
     previous, recent = periods
     n = recent["days"]
 
     def interval(s):
-        return f"{pd.Timestamp(s['start']):%b %-d} – {pd.Timestamp(s['end']):%b %-d}"
+        return f"{day_label(s['start'])} – {day_label(s['end'])}"
 
     current = recent["running_km"] * factor
     prior = previous["running_km"] * factor

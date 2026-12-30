@@ -183,7 +183,7 @@ with status:
     fetched = pd.Timestamp(profile["fetched_at"]) if profile.get("fetched_at") else None
     if fetched:
         stale = fetched.normalize() < today
-        stamp = fetched.strftime("%b %-d") if stale else fetched.strftime("%-I:%M %p")
+        stamp = panels.day_label(fetched) if stale else fetched.strftime("%I:%M %p").lstrip("0")
         light = "led old" if stale else "led"
         st.html(f'<div class="sync-state"><span class="{light}"></span>Synced {stamp}</div>')
 
@@ -202,7 +202,7 @@ aa = acts[acts["date"].between(cutoff, today)].copy()
 with brand:
     st.html(f"""<div class="brand">{panels.MARK}<div>
        <div class="brand-name">Garmin Dashboard</div>
-       <div class="brand-sub">{cutoff:%b %-d, %Y} – {today:%b %-d, %Y} &nbsp; · &nbsp; {len(aa)} activities</div>
+       <div class="brand-sub">{panels.day_label(cutoff)}, {cutoff.year} – {panels.day_label(today)}, {today.year} &nbsp; · &nbsp; {len(aa)} activities</div>
        </div></div>""")
 if refresh or st.session_state.pop("first_sync", False):
     progress = st.progress(0, text="Connecting to Garmin… The first year can take several minutes.")
@@ -365,7 +365,7 @@ if tabs[0].open:
                 colors = [ACCENT if v == peak else "#51B6A6" for v in data]
                 colors[-1] = "#9AD9CC" if today.weekday() < 6 else colors[-1]
                 xlabels = [
-                    f"{max(w, cutoff):%b %-d} – {min(today, w + timedelta(days=6)):%b %-d}"
+                    f"{panels.day_label(max(w, cutoff))} – {panels.day_label(min(today, w + timedelta(days=6)))}"
                     for w in data.index
                 ]
                 fig.add_trace(
@@ -386,7 +386,7 @@ if tabs[0].open:
                 caption = (
                     (
                         f"{daily_dist.sum() * 7 / win:.1f} {DUNIT}/week · Peak {peak:.1f} {DUNIT} "
-                        f"the week of {data.idxmax():%b %-d}"
+                        f"the week of {panels.day_label(data.idxmax())}"
                     )
                     if peak
                     else "No runs recorded in this period"
@@ -437,7 +437,7 @@ if tabs[0].open:
                 section(title, caption)
             if any(pd.Series(t.y).notna().any() for t in fig.data):
                 styled(fig, height=260, ytitle=units_axis)
-                fig.update_xaxes(tickformat="%b" if win >= 180 else "%b %-d", nticks=10)
+                fig.update_xaxes(tickformat="%b" if win >= 180 else "%b %d", nticks=10)
                 fig.update_layout(margin=dict(l=58, r=14, t=14, b=35), hovermode="x unified")
                 st.plotly_chart(fig, width="stretch", theme=None, config={"displayModeBar": False})
             else:

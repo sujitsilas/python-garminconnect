@@ -97,8 +97,7 @@ def test_dashboard_windows_and_missing_measurements(cache, api):
     data = fetch.read_cache(cache / "dashboard.json")
     data["daily"][-1]["steps"] = None
     fetch.write_json(cache / "dashboard.json", data)
-    app_path = cache.parent / "app.py"
-    app_path.write_text(Path(__file__).with_name("app.py").read_text())
+    app_path = Path(__file__).with_name("app.py")
     app = AppTest.from_file(str(app_path), default_timeout=15).run()
     assert not app.exception and not app.error
     assert app.selectbox[0].value == 365
@@ -239,8 +238,7 @@ def test_astra_only_sends_on_submit_and_clears_input(cache, api, monkeypatch):
         }
     )
     monkeypatch.setattr(insights, "request_report", report)
-    test_path = cache.parent / "app.py"
-    test_path.write_text(Path(__file__).with_name("app.py").read_text())
+    test_path = Path(__file__).with_name("app.py")
     app = AppTest.from_file(str(test_path), default_timeout=15).run()
     # AppTest currently exposes tabs as blocks. Supply the selected value for each run.
     nav = app.tabs[-1].label
@@ -267,8 +265,7 @@ def test_keychain_shared_across_sessions_and_manual_report(cache, api, monkeypat
     from dashboard import insights, keychain
 
     fetch.sync(api, date.today(), 30, 30, True, folder=cache)
-    test_path = cache.parent / "app.py"
-    test_path.write_text(Path(__file__).with_name("app.py").read_text())
+    test_path = Path(__file__).with_name("app.py")
     contents = {}
 
     def save(account, value, *, replace=False):
@@ -335,8 +332,7 @@ def test_keychain_failure_does_not_send_or_save_elsewhere(cache, api, monkeypatc
     monkeypatch.setattr(keychain, "exists", lambda account: True)
     monkeypatch.setattr(keychain, "read", Mock(side_effect=keychain.KeychainError("Keychain locked")))
     monkeypatch.setattr(keychain, "save", Mock(side_effect=keychain.KeychainError("Update denied")))
-    test_path = cache.parent / "app.py"
-    test_path.write_text(Path(__file__).with_name("app.py").read_text())
+    test_path = Path(__file__).with_name("app.py")
     app = AppTest.from_file(str(test_path), default_timeout=15).run()
     nav = app.tabs[-1].label
     app.session_state["navigation"] = nav
@@ -456,3 +452,12 @@ def test_days_without_a_watch_are_missing_not_zero(cache, api):
     assert len(view["daily"]) == 2
     assert view["daily"].steps.isna().all() and view["daily"].sleep_hours.isna().all()
     assert api.get_user_summary.call_count == 2
+
+
+def test_short_day_labels_are_portable():
+    from dashboard.panels import day_label
+
+    for day in (1, 11, 31):
+        value = date(2026, 1, day)
+        assert day_label(value) == f"{value:%b} {day}"
+        assert day_label(value.isoformat()) == day_label(pd.Timestamp(value))
